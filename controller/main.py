@@ -160,6 +160,39 @@ def valid_png(data):
     return False
 
 
+ELAPSED = re.compile(r"\+?(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?(?:(\d+)ms)?")
+
+
+def parse_locations(dump, uptime, captured):
+    providers = {}
+    invalid = []
+    for line in dump.splitlines():
+        source = re.match(r"\s*last location\s*=\s*Location\[(gps|network|fused)\b", line)
+        if not source:
+            continue
+        name = source[1]
+        coords = re.match(r"\s+(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)", line[source.end():])
+        elapsed = re.search(r"\bet=([^\s\]]+)", line)
+        duration = elapsed and ELAPSED.fullmatch(elapsed[1])
+        if not coords or not duration or not any(duration.groups()):
+            invalid.append(name)
+            continue
+        days, hours, minutes, seconds, millis = map(int, duration.groups("0"))
+        fix = ((days * 24 + hours) * 60 + minutes) * 60 + seconds + millis / 1000
+        age = max(0, round(float(uptime.split()[0]) - fix, 3))
+        accuracy = re.search(r"\bhAcc=(\d+(?:\.\d+)?)", line)
+        providers[name] = {
+            "latitude": float(coords[1]), "longitude": float(coords[2]),
+            "accuracy_m": float(accuracy[1]) if accuracy else None,
+            "fixed_at": stamp(captured - timedelta(seconds=age)), "age_seconds": age,
+        }
+    snapshot = {"captured_at": stamp(captured), "providers": providers,
+                "status": "ok" if providers else "failed" if invalid else "empty"}
+    if invalid:
+        snapshot["error"] = "无法解析定位来源：" + "、".join(invalid)
+    return snapshot
+
+
 class Adb:
     def __init__(self, config):
         self.config = config
@@ -430,6 +463,7 @@ class Controller:
     def _execute(self, request_id, operation, params, completed, pin=None):
         serial = params["serial"]
         screenshot, screenshot_file = None, None
+        location = None
         error, cleanup_errors, steps = None, [], []
         cleanup = {"home": False, "force_stop": False, "lock": False} if operation == "app/run" else None
         started = stamp(self.clock())
@@ -458,6 +492,11 @@ class Controller:
 
         def adb(*args):
             return self.adb.command(*args, serial=serial)
+
+        def read_location():
+            dump = adb("shell", "dumpsys", "location")
+            uptime = adb("shell", "cat", "/proc/uptime")
+            return parse_locations(dump, uptime, self.clock())
 
         def locked():
             policy = adb("shell", "dumpsys", "window", "policy")
@@ -508,6 +547,11 @@ class Controller:
                     perform("stop_before", lambda: adb("shell", "am", "force-stop", "--user", "current", params["package"]))
                     perform("launch", lambda: self.adb.launch(serial, params["package"]))
                     perform("delay", lambda: self.sleeper(params["delay"]))
+                    try:
+                        location = perform("location", read_location)
+                    except APIError as failure:
+                        location = {"captured_at": stamp(self.clock()), "status": "failed",
+                                    "providers": {}, "error": failure.message}
                 elif operation == "device/test":
                     perform("desktop_wait", lambda: self.sleeper(0.5))
                 else:
@@ -533,6 +577,7 @@ class Controller:
                                 error, http_status = failure, failure.status
             result = {"request_id": request_id, "status": "failed" if error else "succeeded",
                       "started_at": started, "finished_at": stamp(self.clock()), "screenshot": screenshot,
+                      "location": location,
                       "error": error.detail() if error else None, "cleanup_errors": cleanup_errors, "steps": steps}
             if cleanup is not None:
                 result["cleanup"] = cleanup

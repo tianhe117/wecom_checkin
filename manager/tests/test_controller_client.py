@@ -45,6 +45,8 @@ PNG = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2,
 class FakeAdb:
     def __init__(self):
         self.commands = []
+        self.locations = ""
+        self.uptime = "1000000.50 123456.00"
         self.captures = 0
         self.fail_cleanup = False
         self.screenshot_error = None
@@ -65,6 +67,10 @@ class FakeAdb:
 
     def command(self, *args, serial):
         self.commands.append((serial, args))
+        if args == ("shell", "dumpsys", "location"):
+            return self.locations
+        if args == ("shell", "cat", "/proc/uptime"):
+            return self.uptime
         if self.fail_cleanup and self.captures:
             raise controller.APIError(502, "ADB_FAILED", "模拟收尾失败")
         return ""
@@ -143,12 +149,40 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.client.test_device("test-1").status, "succeeded")
         self.assertEqual(self.adb.captures, 3)
 
+    def test_location_order_empty_cache_and_other_operations(self):
+        result = self.client.run_app("empty-cache", delay=3)
+        names = [step["name"] for step in result.payload["steps"]]
+        start = names.index("delay")
+        self.assertEqual(names[start:start+3], ["delay", "location", "screenshot"])
+        self.assertEqual(result.payload["location"]["status"], "empty")
+        self.assertIsNone(self.client.test_device("test-only").payload["location"])
+        self.assertIsNone(self.client.screenshot("image-only").payload["location"])
+        self.assertEqual(self.adb.commands.count((SERIAL, ("shell", "dumpsys", "location"))), 1)
+
+    def test_location_timeout_does_not_fail_run(self):
+        original = self.adb.command
+
+        def timeout(*args, serial):
+            if args == ("shell", "dumpsys", "location"):
+                raise controller.APIError(504, "ADB_TIMEOUT", "ADB 命令超时")
+            return original(*args, serial=serial)
+
+        with patch.object(self.adb, "command", timeout):
+            result = self.client.run_app("timeout-location", delay=0)
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(result.payload["location"]["status"], "failed")
+        self.assertIn("超时", result.payload["location"]["error"])
+        self.assertEqual(result.screenshot_bytes(), PNG)
+        self.assertTrue(result.payload["cleanup"]["lock"])
+
     def test_screenshot_wakes_unlocks_and_keeps_current_app(self):
         result = self.client.screenshot("wake-for-screenshot")
         self.assertEqual(result.status, "succeeded")
-        self.assertEqual([step["name"] for step in result.payload["steps"]], ["wake", "unlock", "screen_wait", "screenshot"])
+        self.assertEqual([step["name"] for step in result.payload["steps"]],
+                         ["wake", "unlock", "screen_wait", "screenshot", "lock_after"])
         self.assertEqual(self.adb.commands, [(SERIAL, ("shell", "input", "keyevent", "KEYCODE_WAKEUP")),
-                                            (SERIAL, ("shell", "wm", "dismiss-keyguard"))])
+                                            (SERIAL, ("shell", "wm", "dismiss-keyguard")),
+                                            (SERIAL, ("shell", "input", "keyevent", "KEYCODE_SLEEP"))])
         self.assertEqual(result.screenshot_bytes(), PNG)
 
     def test_omitted_package_uses_default_and_replay_keeps_original_default(self):

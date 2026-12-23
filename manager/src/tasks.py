@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 
-from .bark import screenshot_signer
+from .bark import latest_point, location_summary, screenshot_signer
 from .controller_client import ControllerClient, ControllerError, ControllerImageError
 from .planner import Planner, SLOTS, controller_configured, effective_schedule, load_overrides
 from .storage import now, stamp
@@ -21,6 +21,7 @@ KINDS = {"full": "手动执行", "test": "手机连接测试", "screenshot": "�
 METHODS = {"full": "run_app", "test": "test_device", "screenshot": "screenshot"}
 STEP_NAMES = {"wake": "点亮屏幕", "unlock": "解除锁屏", "home_before": "返回手机桌面",
               "stop_before": "关闭目标应用", "launch": "启动目标应用", "delay": "等待应用就绪",
+              "location": "读取定位信息",
               "desktop_wait": "等待桌面稳定", "screen_wait": "等待屏幕就绪", "screenshot": "保存本次截图",
               "home_after": "返回手机桌面", "stop_after": "再次关闭目标应用", "lock_after": "锁定屏幕"}
 TERMINAL = {"completed", "failed", "missed", "unknown", "cancelled"}
@@ -46,19 +47,29 @@ class Service:
         self.poll_seconds = 2
         self.not_found_seconds = 60
 
+    def _end_stale_run(self, run, dispatch):
+        if dispatch.get("sent") or (not dispatch and run["status"] == "running"):
+            status, reason = "unknown", "历史任务执行结果未知，未重新派发"
+        elif run["trigger"] == "automatic":
+            status, reason = "missed", "已错过计划，未补执行"
+        else:
+            status, reason = "cancelled", "历史手动任务已取消，请按需重新发起"
+        dispatch.pop("api_key", None)
+        self.store.change_run(run["id"], status=status, reason=reason, finished_at=stamp(self.clock()),
+                              dispatch=dispatch, bark_status="not_needed")
+
     def recover(self):
         self.planner.recover()
+        today = self.clock().date().isoformat()
         with self.store.connect() as db:
-            rows = db.execute("SELECT id,status,trigger FROM runs WHERE status IN ('queued','running') ORDER BY created_at").fetchall()
+            rows = db.execute("SELECT id,status,trigger,day FROM runs WHERE status IN ('queued','running') ORDER BY created_at").fetchall()
         for row in rows:
-            if not self.store.dispatch(row["id"]):
-                # Legacy local ADB tasks have no remote request to recover.
-                status = "unknown" if row["status"] == "running" else "missed" if row["trigger"] == "automatic" else "cancelled"
-                self.store.change_run(row["id"], status=status, reason="旧版本遗留任务，请核对后手动执行", finished_at=stamp(self.clock()),
-                                      bark_status="not_needed" if status == "cancelled" else "pending")
-                continue
-            priority = -10 if row["status"] == "running" else 0 if row["trigger"] == "manual" else 10
-            self.phone_queue.put((priority, next(self.sequence), row["id"]))
+            dispatch = self.store.dispatch(row["id"])
+            if row["day"] == today and dispatch.get("sent"):
+                # Only look up a request already sent today. Never replay a queued operation.
+                self.phone_queue.put((-10, next(self.sequence), row["id"]))
+            else:
+                self._end_stale_run(row, dispatch)
         for notice in self.store.get("_notices", []):
             if notice["status"] == "queued":
                 self.notice_queue.put(("event", notice["id"]))
@@ -218,6 +229,9 @@ class Service:
             if not run or run["status"] not in {"queued", "running"}:
                 return
             dispatch = self.store.dispatch(run_id)
+            if run["day"] != self.clock().date().isoformat():
+                self._end_stale_run(run, dispatch)
+                return
             if not dispatch.get("sent") and run["trigger"] == "automatic":
                 with self.store.connect() as db:
                     plan = dict(db.execute("SELECT * FROM plans WHERE id=?", (run["plan_id"],)).fetchone())
@@ -239,6 +253,9 @@ class Service:
             polling = dispatch["sent"]
             not_found_since = None
             while not self.stop_event.is_set():
+                if run["day"] != self.clock().date().isoformat():
+                    self._end_stale_run(run, dispatch)
+                    return
                 try:
                     if polling:
                         result = client.get_request(run["request_id"])
@@ -256,6 +273,11 @@ class Service:
                         self.store.change_run(run_id, dispatch=dispatch)
                         result = getattr(client, METHODS[run["kind"]])(run["request_id"], **params)
                 except ControllerError:
+                    if polling:
+                        not_found_since = not_found_since if not_found_since is not None else time.monotonic()
+                        if time.monotonic() - not_found_since >= self.not_found_seconds:
+                            self._finish(run_id, status="unknown", reason="持续无法查询控制端，未重新派发")
+                            return
                     polling = True
                     self.store.change_run(run_id, reason="控制端暂不可达，正在按原请求编号查询结果")
                 else:
@@ -317,6 +339,7 @@ class Service:
         if payload.get("screenshot"):
             payload["screenshot"] = {key: value for key, value in payload["screenshot"].items() if key != "base64"}
         payload["http_status"] = result.http_status if result else None
+        values["location_json"] = payload.pop("location", None)
         values["remote_result"] = payload
         device = self.store.get("_device_state", {})
         serial = payload.get("serial", self.store.dispatch(run_id).get("params", {}).get("serial", ""))
@@ -370,7 +393,13 @@ class Service:
             labels = {"completed": "操作完成", "failed": "执行失败", "missed": "计划已错过", "unknown": "结果未知"}
             name = SLOTS.get(run["slot"], KINDS[run["kind"]])
             title = f"{name} · {labels.get(run['status'], run['status'])}"
-            body = f"{run['created_at'][:19]}\n{run['reason'] or '手机操作完成，请查看本次截图。'}"
+            point = latest_point(run["location"]) if run["kind"] == "full" else None
+            if point:
+                body = location_summary(point, latest_point(self.store.previous_location(run)))
+                if run["reason"]:
+                    body += "\n" + run["reason"]
+            else:
+                body = f"{run['created_at'][:19]}\n{run['reason'] or '手机操作完成，请查看本次截图。'}"
             if not run["screenshot"]:
                 body += "\n本次未采集到截图。"
             image = ""

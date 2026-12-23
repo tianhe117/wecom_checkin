@@ -38,6 +38,12 @@
 .login-card .notice{margin-bottom:12px}
 .fit-detail .step-list li small{white-space:nowrap}
 .form-content,.summary-panel,.steps-panel{overflow:auto}
+.fit-detail:has(#detail-summary:checked) .summary-panel{justify-content:safe center;align-content:safe center}
+.location-info{grid-column:1/-1;flex:none;font-size:12px;line-height:1.65;overflow-wrap:anywhere}
+.location-info summary{cursor:pointer;padding:10px 0}
+.location-info summary span{float:right}
+.location-point{margin-top:8px;padding:8px 0;border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
+.location-point b{margin-left:6px;background:#e3f3ea;color:#245c48;border-radius:5px;padding:2px 6px;font-size:11px}
 .device-tip>span:last-child{min-width:0;overflow-wrap:anywhere}
 .step-error{display:block;color:var(--amber);font-size:10px;overflow-wrap:anywhere}
 @media(max-width:820px){.hero-device-meta{font-size:9px;gap:6px}.hero-device-meta>.flex{max-width:63%}.form-actions form .btn{min-height:34px}.home-actions form .btn{font-size:10px;min-height:34px;padding:6px 5px}.record-right{flex-shrink:0}.fit-detail .detail-result p{font-size:10px}}

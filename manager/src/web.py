@@ -80,6 +80,14 @@ def create_app(directory=None, *, store=None, service=None, secure_cookie=True):
             return "—"
         return (datetime.fromisoformat(value) if isinstance(value, str) else value).astimezone(TZ).strftime(fmt)
 
+    @app.template_filter("location_age")
+    def location_age(seconds):
+        days, rest = divmod(int(seconds), 86400)
+        hours, rest = divmod(rest, 3600)
+        minutes, seconds = divmod(rest, 60)
+        parts = ((days, "天"), (hours, "小时"), (minutes, "分"), (seconds, "秒"))
+        return "".join(f"{n}{unit}" for n, unit in parts if n) or "0秒"
+
     @app.template_filter("relative")
     def relative(value):
         day = datetime.fromisoformat(value).astimezone(TZ).date()

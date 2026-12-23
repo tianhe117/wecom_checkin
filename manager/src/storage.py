@@ -61,6 +61,8 @@ class Store:
                 CREATE INDEX IF NOT EXISTS runs_date ON runs(day,created_at);
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
+            if "location_json" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN location_json TEXT")
             for column in ("dispatch", "remote_result"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE runs ADD COLUMN {column} TEXT NOT NULL DEFAULT '{{}}'")
@@ -124,10 +126,24 @@ class Store:
         row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
         return self.decode_run(row) if row else None
 
+    def previous_location(self, run):
+        # Select the preceding check-in even when its location is missing.
+        with self.connect() as db:
+            row = db.execute("""
+                SELECT location_json FROM runs
+                WHERE kind='full' AND started_at IS NOT NULL
+                  AND json_extract(device, '$.serial')=?
+                  AND rowid < (SELECT rowid FROM runs WHERE id=?)
+                ORDER BY rowid DESC LIMIT 1
+            """, (run["device"].get("serial"), run["id"])).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
+
     @staticmethod
     def decode_run(row):
         result = dict(row)
         result.pop("dispatch", None)  # The snapshot contains a server-side API key.
+        location = result.pop("location_json")
+        result["location"] = json.loads(location) if location else None
         for key in ("steps", "device", "remote_result"):
             result[key] = json.loads(result[key])
         return result
@@ -138,10 +154,12 @@ class Store:
         return json.loads(row[0]) if row else {}
 
     def change_run(self, run_id, **values):
-        allowed = {"status", "reason", "steps", "started_at", "finished_at", "screenshot", "screenshot_at", "device", "bark_status", "bark_error", "dispatch", "remote_result"}
+        allowed = {"status", "reason", "steps", "started_at", "finished_at", "screenshot", "screenshot_at",
+                   "device", "bark_status", "bark_error", "dispatch", "remote_result", "location_json"}
         if not values or set(values) - allowed:
             raise ValueError("Invalid run fields")
-        values = {k: json.dumps(v, ensure_ascii=False) if k in {"steps", "device", "dispatch", "remote_result"} else v for k, v in values.items()}
+        json_fields = {"steps", "device", "dispatch", "remote_result", "location_json"}
+        values = {k: json.dumps(v, ensure_ascii=False) if k in json_fields and v is not None else v for k, v in values.items()}
         with self.connect(write=True) as db:
             db.execute("UPDATE runs SET " + ",".join(f"{k}=?" for k in values) + " WHERE id=?", [*values.values(), run_id])
             if "status" in values:

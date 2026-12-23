@@ -87,6 +87,47 @@ class ManagerTests(unittest.TestCase):
         with self.store.connect() as db:
             return db.execute("SELECT id FROM runs WHERE plan_id=?", (row[0],)).fetchone()[0]
 
+    def test_location_saved_and_rendered_by_age(self):
+        self.adb.locations = """
+            last location=Location[gps 31.123456,120.25 hAcc=96.81242 et=+10d1h2m3s184ms alt=5]
+            last location=Location[fused -3.25,-11.2 et=+500ms]
+            last location=Location[network 31.5,120.6 hAcc=35 et=+11d13h45m42s500ms]
+            history: Location[gps 0,0 et=+11d13h46m40s]
+        """
+        run_id = self.automatic_run()
+        self.service.execute(run_id)
+        run = self.store.run(run_id)
+        location = run["location"]
+        self.assertEqual(location["status"], "ok")
+        points = location["providers"]
+        self.assertEqual(points["network"]["age_seconds"], 58)
+        self.assertEqual(points["gps"]["accuracy_m"], 96.81242)
+        self.assertEqual(points["gps"]["age_seconds"], 132277.316)
+        self.assertEqual(points["fused"]["age_seconds"], 1000000)
+        self.assertEqual(datetime.fromisoformat(location["captured_at"]) -
+                         datetime.fromisoformat(points["network"]["fixed_at"]), timedelta(seconds=58))
+        browser, _ = self.web_browser()
+        html = browser.get(f"/runs/{run_id}").get_data(as_text=True)
+        self.assertLess(html.index("Network 网络定位"), html.index("最新"))
+        self.assertLess(html.index("最新"), html.index("GPS 卫星定位"))
+        self.assertLess(html.index("GPS 卫星定位"), html.index("Fused 融合定位"))
+        self.assertIn("经度 120.25 · 纬度 31.123456", html)
+        self.assertIn("采集时差 58秒", html)
+
+    def test_partial_location_and_legacy_run(self):
+        self.adb.locations = ("last location=Location[gps invalid]\n"
+                              "last location=Location[network 1,2 hAcc=5 et=+2s]")
+        run_id = self.service.submit("full", "partial-location")
+        self.service.execute(run_id)
+        run = self.store.run(run_id)
+        self.assertEqual(run["status"], "completed")
+        self.assertEqual(list(run["location"]["providers"]), ["network"])
+        self.assertIn("gps", run["location"]["error"])
+        self.store.change_run(run_id, location_json=None)
+        browser, _ = self.web_browser()
+        html = browser.get(f"/runs/{run_id}").get_data(as_text=True)
+        self.assertIn('定位信息 <span class="muted">未采集', html)
+
     def test_manual_snapshot_duplicate_clicks_result_and_notification(self):
         self.service.probe()
         run_id = self.service.submit("full", "manual-1")
@@ -113,6 +154,33 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(len(notices), 2)
         self.assertEqual(notices[0][2], "")  # A public URL is required to attach a screenshot.
         self.assertEqual(self.adb.captures, 1)
+
+    def test_bark_location_uses_previous_checkin_and_saved_age(self):
+        bodies = []
+        self.service.sender = lambda settings, title, body, image: (bodies.append(body) or ("sent", ""))
+
+        def send(key, dump, kind="full"):
+            self.adb.locations = dump
+            identifier = self.service.submit(kind, key)
+            self.service.execute(identifier)
+            self.service.send_notice("run", identifier)
+            return identifier
+
+        self.adb.uptime = "180.0 0"
+        send("first", "last location=Location[gps 0,120 hAcc=12 et=+2m40s]")
+        self.assertEqual(bodies[-1], "当前位置：120.0, 0.0\n精度：±12米\n采集时间：20秒前")
+        send("image", "", "screenshot")
+        self.assertNotIn("当前位置", bodies[-1])
+        dump = ("last location=Location[gps 1,120 hAcc=5 et=+10s]\n"
+                "last location=Location[network 0.001,120 hAcc=8.5 et=+1m]")
+        second = send("second", dump)
+        expected = "当前位置：120.0, 0.001\n精度：±8.5米\n采集时间：120秒前（2分钟前）\n上次位置距离：111米"
+        self.assertEqual(bodies[-1], expected)
+        send("missing", "")
+        send("after-missing", dump)
+        self.assertNotIn("上次位置距离", bodies[-1])
+        self.service.send_notice("run", second)
+        self.assertEqual(bodies[-1], expected)
 
     def test_bark_image_payload_signed_access_expiry_and_resend(self):
         self.store.update({"bark_key": "test-bark-key", "public_url": "https://checkin.example/"})
@@ -243,6 +311,51 @@ class ManagerTests(unittest.TestCase):
                 self.service.execute(run_id)
                 self.assertEqual(self.store.run(run_id)["status"], "missed")
         self.assertEqual(self.adb.captures, 0)
+
+    def test_restart_drops_old_queue_and_releases_new_requests(self):
+        test = self.service.submit("test", "old-test")
+        dispatch = self.store.dispatch(test)
+        dispatch["sent"] = True
+        self.store.change_run(test, status="running", dispatch=dispatch)
+        full = self.service.submit("full", "old-full")
+        image = self.service.submit("screenshot", "old-image")
+        self.at += timedelta(days=1)
+        restarted = self.new_service()
+        restarted.recover()
+        self.assertTrue(restarted.phone_queue.empty())
+        self.assertEqual(self.store.run(test)["status"], "unknown")
+        for run_id in (full, image):
+            self.assertEqual(self.store.run(run_id)["status"], "cancelled")
+            self.assertNotIn("api_key", self.store.dispatch(run_id))
+        self.assertEqual(self.adb.commands, [])
+        fresh = restarted.submit("screenshot", "fresh")
+        self.assertNotEqual(fresh, image)
+        restarted.execute(fresh)
+        self.assertEqual(self.store.run(fresh)["status"], "completed")
+
+    def test_restart_does_not_send_even_same_day_queued_operations(self):
+        automatic = self.automatic_run()
+        manual = self.service.submit("full", "queued-manual")
+        restarted = self.new_service()
+        restarted.recover()
+        self.assertTrue(restarted.phone_queue.empty())
+        self.assertEqual(self.store.run(manual)["status"], "cancelled")
+        run = self.store.run(automatic)
+        self.assertEqual(run["status"], "missed")
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT status FROM plans WHERE id=?", (run["plan_id"],)).fetchone()[0], "missed")
+        self.assertFalse(self.adb.commands)
+
+    def test_unreachable_query_stops_without_resubmission(self):
+        run_id = self.service.submit("full", "unreachable")
+        dispatch = self.store.dispatch(run_id)
+        dispatch["sent"] = True
+        self.store.change_run(run_id, status="running", dispatch=dispatch)
+        self.service.not_found_seconds = 0
+        with patch.object(ControllerClient, "get_request", side_effect=ControllerTransportError("offline")):
+            self.service.execute(run_id)
+        self.assertEqual(self.store.run(run_id)["status"], "unknown")
+        self.assertFalse(self.adb.commands)
 
     def test_restart_recovers_original_id_instead_of_posting_again(self):
         run_id = self.service.submit("screenshot", "restarted")
