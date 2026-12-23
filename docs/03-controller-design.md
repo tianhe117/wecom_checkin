@@ -32,6 +32,7 @@
 | 关闭目标应用 | `shell am force-stop --user current <package>` |
 | 启动目标应用 | `shell monkey -p <package> -c android.intent.category.LAUNCHER 1` |
 | 等待 | 启动命令返回后等待本次 `delay` 秒 |
+| 读取定位 | 依次执行 `shell dumpsys location` 和 `shell cat /proc/uptime`，采集一次系统定位缓存 |
 | 截图 | `exec-out screencap -p`，校验 PNG 后保存 |
 | 收尾 | 返回桌面、关闭目标应用、执行 `KEYCODE_SLEEP` 锁屏 |
 
@@ -42,6 +43,12 @@
 PIN 通过 POST JSON 请求体传入，仅保留在本次执行的内存中，不写入配置、请求账本、响应或日志。PIN 输入命令的错误详情使用固定文本，避免回显凭据。相同 `request_id` 继续返回原结果，PIN 不参与去重参数比较，修改 PIN 后重新执行须使用新的 `request_id`。重新启动控制端后沿用现有的中断恢复规则，不自动重放 PIN。
 
 完整应用流程在手机操作开始后发生错误时，仍分别尝试三项收尾，一项失败不阻止后续收尾。主错误、收尾错误和已有截图分别保留；截图成功但收尾失败时，整体仍为失败。受理前校验失败不操作手机。
+
+### 2.1 定位采集
+
+仅完整应用流程读取 `gps`、`network`、`fused` 各自的 `last location`。将定位记录的 `et` 换算为秒，用手机运行秒数减去它得到定位时差，再用采集时间减去时差推算定位时间。
+
+保留所有可解析的来源。查询超时或解析失败时记录原因，继续截图，不计入主错误。
 
 ## 3. API 契约
 
@@ -86,9 +93,12 @@ PIN 通过 POST JSON 请求体传入，仅保留在本次执行的内存中，�
 | `serial`、`package`、`delay` | 首次受理实际采用的参数，应用参数仅用于应用操作 |
 | `created_at`、`started_at`、`finished_at` | 受理、开始和结束时间，未发生的时间为 `null` |
 | `current_step`、`steps` | 当前步骤，以及结果中的步骤列表；步骤记录名称、状态与错误 |
+| `location` | 定位快照，含采集时间 `captured_at`、状态 `status`、各来源数据 `providers` 和可选错误原因 `error`。未采集时为 `null` |
 | `screenshot` | 结果中的 PNG 对象，含 `content_type`、`captured_at`、`base64`；未取得截图时为 `null` |
 | `cleanup` | 应用操作的 `home`、`force_stop`、`lock` 收尾结果 |
 | `error`、`cleanup_errors` | 主错误与收尾错误；错误对象含 `code`、`message`、`step` |
+
+`location.status` 取 `ok`（至少一条可用）、`empty`（无定位）、`failed`（采集失败）。`providers` 以来源名为键，每条保存原始经纬度 `longitude`、`latitude`，水平精度 `accuracy_m`（米）、定位时间 `fixed_at` 和定位时差 `age_seconds`（秒）。
 
 受理前错误仅返回请求编号（可为 `null`）及错误对象，不生成执行记录。终态 `succeeded` 表示手机操作、截图与所需收尾均完成，实际业务结果由用户查看截图确认。
 
